@@ -25,7 +25,7 @@ export function forwardBlock(m: unknown): string;
 export type MailFile = { name: string; size: number; mime: string };
 export type MailMessage = { id: string; html?: string; text?: string; from: string; to?: string; cc?: string; files: MailFile[] };
 export type MailInput = { channel: string; connector?: string; account?: string; ext: string };
-export function readMail(a: MailInput, opts?: { fetcher?: typeof fetch; dir?: string }): Promise<{ ok: boolean; messages?: MailMessage[]; labels?: string[]; error?: string; unsupported?: boolean }>;
+export function readMail(a: MailInput, opts?: { fetcher?: typeof fetch; dir?: string; clock?: () => number; sleep?: (ms: number) => Promise<void> }): Promise<{ ok: boolean; messages?: MailMessage[]; labels?: string[]; error?: string; unsupported?: boolean }>;
 export function mailParts(payload: unknown): { html: string | null; text: string | null; files: (MailFile & { id?: string; data?: string })[]; inline: (MailFile & { id?: string; data?: string; cid: string })[] };
 export function splitAddresses(v: string): string[];
 export type MirrorAction = 'archive' | 'inbox' | 'read' | 'unread';
@@ -45,7 +45,7 @@ export function slackHit(m: unknown): SearchHit;
 export type FetchedThread = SyncThread & { inbox: boolean; unread: boolean };
 /** A Slack conversation key → its channel and thread ts (null: a DM's own key), or null. */
 export function slackExt(ext: string): { channel: string; ts: string | null } | null;
-export function fetchThread(a: MailInput, opts?: { fetcher?: typeof fetch; dir?: string }): Promise<{ ok: boolean; thread?: FetchedThread; error?: string; unsupported?: boolean }>;
+export function fetchThread(a: MailInput, opts?: { fetcher?: typeof fetch; dir?: string; clock?: () => number; sleep?: (ms: number) => Promise<void> }): Promise<{ ok: boolean; thread?: FetchedThread; error?: string; unsupported?: boolean }>;
 export function isAutoAddress(email: string | null | undefined): boolean;
 export const AGENDA_MAX: number;
 export type AgendaInput = { connector?: string; account?: string; from: string; to: string };

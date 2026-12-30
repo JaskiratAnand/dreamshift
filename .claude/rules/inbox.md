@@ -99,6 +99,8 @@ Slack reply mentions (`toSlackText` in `web/slackview.ts`) convert `@Name`, `@he
 
 Reviews: a fix to the mail, Slack or HTML parsing here (`kit/lib/inboxsync.mjs`, `web/mailview.ts`, `web/slackview.ts`) for one more cut boundary, a rare MIME or encoding shape or a rare markup is taken only with a real person's report and a test of a few lines (CONTRIBUTING.md, "Edge cases in text handling"); without one it is closed. Add new rules here as rules, not as one more case.
 
+Gmail's quota (docs/inbox.md): `GMAIL_COST` in `kit/lib/inboxsync.mjs` is Google's own table, never an estimate, and the sync, a search and opening a mail go through `gmailCall` with it (a send never does: it must not go out twice). `RUN_UNITS` always covers `MAX_THREADS` whole threads and the lists: a run that cannot read all its new threads keeps its cursor and would read the same ones forever. The quota is per account, so a run reads the channels side by side.
+
 See also (notes that name the same files; read them before you change shared rules): `cards-web`.
 
 Links in outside content (Office previews in `server/docview.ts`, mail in `web/MailBody.tsx`, Slack messages in `web/slackview.ts`) stay links only by one rule, `contentHref` in `shared/links/contenthref.ts`: web pages, mail, phone and anchors in the page; anything else (taskdesk:, file:, javascript:, an app's own scheme) becomes plain text. Links an agent sends go by `safeHref` in `web/links.ts` instead. Test `shared/links/contenthref.test.ts`.

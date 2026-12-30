@@ -891,7 +891,7 @@ test('Gmail quota: which errors wait, Retry-After, the pacer spaces requests and
   await assert.rejects(late.take(10), e => e.limited, 'no wait past the deadline')
 })
 
-/** A fake Gmail with scripted quota answers: `limit(path)` returns a Response to answer instead, or null. `inbox`: the
+/** A fake Gmail with scripted quota answers: `limit(path, query)` returns a Response to answer instead, or null. `inbox`: the
  *  whole inbox (the mirror's list); `recent`: the first run's 3-day list. */
 function quotaGmail({ recent = [], inbox = recent, limit = () => null } = {}) {
   const asked = []
@@ -900,7 +900,7 @@ function quotaGmail({ recent = [], inbox = recent, limit = () => null } = {}) {
     const ok = j => new Response(JSON.stringify(j), { status: 200 })
     if (u.hostname === 'oauth2.googleapis.com') return ok({ access_token: 'ya29.fresh', expires_in: 3600 })
     asked.push(u.pathname.replace('/gmail/v1/users/me', '') + u.search)
-    const l = limit(u.pathname)
+    const l = limit(u.pathname, u.searchParams)
     if (l) return l
     if (u.pathname.endsWith('/profile')) return ok({ emailAddress: 'me@example.com', historyId: '900' })
     if (u.pathname.endsWith('/history')) return ok({ history: [] })
@@ -1071,10 +1071,61 @@ test('Gmail re-delivery after a deferred cursor: the same threads come again, th
   assert.equal(r2.threads[2].subject, r.threads[0].subject, 'the same conversation, not a copy')
 })
 
+test("Gmail quota by Google's own costs: a run reads its 25 new threads, and the person can still open a mail and search", async () => {
+  const src = gmailSetup()
+  const tm = fakeTime()
+  const fresh = Array.from({ length: s.MAX_THREADS }, (_, i) => `n${i}`)
+  const spent = []
+  // Google's table and its 6,000 units a minute, not GMAIL_COST: a wrong number there must fail here.
+  const limit = (p, q) => {
+    const cost = p.endsWith('/profile') ? 1 : p.endsWith('/history') ? 2 : p.endsWith('/threads') ? 10 : q.get('format') === 'full' ? 120 : 40
+    if (spent.filter(x => x.at > tm.t - 60_000).reduce((n, x) => n + x.cost, cost) > 6000) return quota403()
+    spent.push({ at: tm.t, cost })
+    return p.endsWith('/history') ? historyOf(fresh) : null
+  }
+  const { fetcher } = quotaGmail({ inbox: [...fresh, ...Array.from({ length: 40 }, (_, i) => `o${i}`)], limit })
+  const opts = { fetcher, dir, clock: tm.clock, sleep: tm.sleep }
+  const r = (await s.runSync({ sources: [{ ...src, cursor: '800' }] }, opts)).results[0]
+  assert.deepEqual([r.cursor, r.pending], ['900', undefined], 'all new threads read: the cursor moves on')
+  assert.equal((await s.readMail({ ...src, ext: 'n0' }, opts)).error, undefined)
+  const found = await s.searchMail({ ...src, q: 'invoice' }, opts)
+  assert.deepEqual([found.error, found.hits.length], [undefined, s.SEARCH_MAX])
+})
+
+test('runSync reads the channels side by side: a slow one does not hold up the others', async () => {
+  const src = gmailSetup()
+  const gmail = quotaGmail()
+  let profiles = 0
+  let second
+  const both = new Promise((resolve, reject) => {
+    second = resolve
+    setTimeout(reject, 2000, new Error('the second channel waited for the first')).unref()
+  })
+  const fetcher = async url => {
+    if (url.endsWith('/profile')) {
+      if (++profiles === 2) second()
+      await both
+    }
+    return gmail.fetcher(url)
+  }
+  const { results } = await s.runSync({ sources: [src, { ...src, id: 'g2' }] }, { fetcher, dir })
+  assert.deepEqual(results.map(r => [r.id, r.error]), [['g', undefined], ['g2', undefined]])
+})
+
+test('Gmail quota: opening a mail or a search result waits and asks again', async () => {
+  const src = gmailSetup()
+  for (const open of [s.readMail, s.fetchThread]) {
+    const tm = fakeTime()
+    let refused = 0
+    const { fetcher } = quotaGmail({ limit: p => (p.endsWith('/threads/a1') && ++refused < 3 ? quota403() : null) })
+    assert.equal((await open({ ...src, ext: 'a1' }, { fetcher, dir, clock: tm.clock, sleep: tm.sleep })).error, undefined)
+  }
+})
+
 test('Gmail drain under a quota cap below MAX_THREADS: pending shrinks run over run, no starvation', async () => {
   // The quota answers after the first 10 thread reads of a run, so each run's capacity (10) is below
   // MAX_THREADS (25). Even then every run drains part of the waiting queue: 45 → 35 → 25 → 0. Production
-  // capacity is far above this boundary (148 reads per run, validation run R-002).
+  // capacity is above this boundary (RUN_UNITS covers MAX_THREADS reads).
   const src = gmailSetup()
   const tm = fakeTime()
   const waiting = Array.from({ length: 45 }, (_, i) => ({ id: `w${i + 1}` }))

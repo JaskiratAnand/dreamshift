@@ -512,19 +512,25 @@ async function googleToken(c, fetcher, dir) {
 const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me'
 
 // ---- Gmail quota ----
-// Gmail counts "quota units" per user and minute (Google's table: getProfile 1, history.list 2, threads.list 10,
-// threads.get 10, threads.modify 10). A new Google Cloud project gets 6,000 units per minute per user, and it cannot be
-// raised, so a first sync used to hit 403 "Quota exceeded" and start over every run. The sync now paces its requests
-// below GMAIL_UNITS_PER_MIN, spends at most RUN_UNITS per run (runs every 2 minutes, more after a send), waits and
-// retries on 403 quota / 429 (Retry-After, else backoff), and when it is still limited it stops the run and keeps what
-// it read: the cursor moves on and the threads not read yet wait in `pending` for the next run.
-export const GMAIL_COST = { profile: 1, history: 2, list: 10, thread: 10, modify: 10, batch: 50 }
+// Gmail counts "quota units" per user and minute (GMAIL_COST is Google's table, as of May 2026:
+// https://developers.google.com/workspace/gmail/api/reference/quota). A new Google Cloud project gets 6,000 units per
+// minute per user, and it cannot be raised, so a first sync used to hit 403 "Quota exceeded" and start over every run.
+// The sync now paces its requests below GMAIL_UNITS_PER_MIN, spends at most RUN_UNITS per run (runs every 2 minutes,
+// more after a send), waits and retries on 403 quota / 429 (Retry-After, else backoff), and when it is still limited it
+// stops the run and keeps what it read: the cursor moves on and the threads not read yet wait in `pending` for the next
+// run.
+/** `thread`: with format=full; `threadLight`: minimal or metadata. */
+export const GMAIL_COST = { profile: 1, history: 2, list: 10, thread: 120, threadLight: 40, attachment: 20, modify: 10, batch: 50 }
 export const GMAIL_UNITS_PER_MIN = 4000
-/** Units one run may spend; the pacer lets this many go at once before it spaces requests out. */
-export const RUN_UNITS = 1500
-const BURST_UNITS = 300
+/** Units one run may spend. Always enough for MAX_THREADS whole threads and the lists: a run that cannot read all its
+ *  new threads keeps the old cursor, so with less it would read the same ones again every time. */
+export const RUN_UNITS = 4000
+/** The pacer lets this many go at once before it spaces requests out. */
+const BURST_UNITS = 600
 /** One sync run ends by then (the server gives the kit 110 s). */
 export const RUN_MS = 80_000
+/** What a person waits for (a mail they open, a search) ends by then. */
+const WAIT_MS = 20_000
 export const QUOTA_RETRIES = 4
 const BACKOFF_MS = 2000
 const MAX_WAIT_MS = 60_000
@@ -1405,7 +1411,7 @@ export async function mirrorAction(a, { fetcher = fetch, dir = CONFIG_DIR, clock
       const unseen = labels.removeLabelIds && a.cursor ? await unseenIn(get, a) : new Set()
       if (!unseen.size) await post(`${thread}/modify`, GMAIL_COST.modify, labels)
       else {
-        const all = (await get(`${thread}?format=minimal`, GMAIL_COST.thread)).messages ?? []
+        const all = (await get(`${thread}?format=minimal`, GMAIL_COST.threadLight)).messages ?? []
         const ids = all.filter(m => !unseen.has(m.id) && labels.removeLabelIds.some(l => m.labelIds?.includes(l))).map(m => m.id)
         if (ids.length) await post('/messages/batchModify', GMAIL_COST.batch, { ids, ...labels })
       }
@@ -1536,13 +1542,14 @@ export function mailParts(payload) {
 
 /** One Gmail thread for the thread view: per message its HTML (inline images as data: addresses), plain text,
  *  recipients and attachment names. {channel, connector, account, ext} */
-export async function readMail(a, { fetcher = fetch, dir = CONFIG_DIR } = {}) {
+export async function readMail(a, { fetcher = fetch, dir = CONFIG_DIR, clock = Date.now, sleep } = {}) {
   const c = a.connector ? connectorsOf(dir)[a.connector] : null
   if (adapterOf(a, c) !== 'gmail') return { ok: false, unsupported: true }
   try {
     const token = await googleToken(c, fetcher, dir)
-    const get = p => getJson(fetcher, `${GMAIL}${p}`, token)
-    const th = await get(`/threads/${encodeURIComponent(a.ext)}?format=full`)
+    const pacer = gmailPacer({ clock, sleep, deadline: clock() + WAIT_MS })
+    const get = (p, cost) => gmailCall(fetcher, token, pacer, p, cost)
+    const th = await get(`/threads/${encodeURIComponent(a.ext)}?format=full`, GMAIL_COST.thread)
     // The thread's labels (Gmail shows a thread starred when one of its messages is).
     const labels = [...new Set((th.messages ?? []).flatMap(m => m.labelIds ?? []))].filter(l => typeof l === 'string' && LABEL_ID.test(l))
     let budget = MAX_INLINE_N
@@ -1559,7 +1566,7 @@ export async function readMail(a, { fetcher = fetch, dir = CONFIG_DIR } = {}) {
           if (!n || (!img.id && !img.data) || img.size > MAX_INLINE || budget <= 0 || n * Math.ceil((img.size * 4) / 3) > room) continue
           budget--
           try {
-            const att = img.id ? await get(`/messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(img.id)}`) : img
+            const att = img.id ? await get(`/messages/${encodeURIComponent(m.id)}/attachments/${encodeURIComponent(img.id)}`, GMAIL_COST.attachment) : img
             const data = String(att.data ?? '').replace(/-/g, '+').replace(/_/g, '/')
             const address = `data:${img.mime};base64,${data}`
             if (data.length > Math.ceil((MAX_INLINE * 4) / 3) + 4 || n * address.length > room) continue
@@ -1655,8 +1662,8 @@ export async function readAgenda(a, { fetcher = fetch, dir = CONFIG_DIR } = {}) 
 
 /** Results one search gives per channel, at most. */
 export const SEARCH_MAX = 20
-/** Gmail units one search may spend: threads.list (10) + a metadata read per thread (10 each). */
-const SEARCH_UNITS = 10 + SEARCH_MAX * 10
+/** Gmail units one search may spend: threads.list and a metadata read per thread. */
+const SEARCH_UNITS = GMAIL_COST.list + SEARCH_MAX * GMAIL_COST.threadLight
 
 /** Runs `fn` over `items`, `n` at a time, in order. */
 async function inBatches(items, n, fn) {
@@ -1707,8 +1714,8 @@ export async function searchMail(a, { fetcher = fetch, dir = CONFIG_DIR, clock =
   try {
     if (kind === 'gmail') {
       const token = await googleToken(c, fetcher, dir)
-      // The same pacing as the sync (Gmail's quota per minute): one search spends at most SEARCH_UNITS, within 20 s.
-      const pacer = gmailPacer({ clock, sleep, budget: SEARCH_UNITS + GMAIL_COST.profile, deadline: clock() + 20_000 })
+      // The same pacing as the sync (Gmail's quota per minute): one search spends at most SEARCH_UNITS, within WAIT_MS.
+      const pacer = gmailPacer({ clock, sleep, budget: SEARCH_UNITS + GMAIL_COST.profile, deadline: clock() + WAIT_MS })
       const get = (p, cost) => gmailCall(fetcher, token, pacer, p, cost)
       const me = String(a.account ?? '').toLowerCase()
       const l = await get(`/threads?maxResults=${SEARCH_MAX}&q=${encodeURIComponent(q)}`, GMAIL_COST.list)
@@ -1717,7 +1724,7 @@ export async function searchMail(a, { fetcher = fetch, dir = CONFIG_DIR, clock =
       let error
       const hits = await inBatches(ids, 5, async id => {
         try {
-          return gmailHit(await get(`/threads/${encodeURIComponent(id)}?format=metadata${meta}`, GMAIL_COST.thread), me)
+          return gmailHit(await get(`/threads/${encodeURIComponent(id)}?format=metadata${meta}`, GMAIL_COST.threadLight), me)
         } catch (e) {
           if (e.status === 404) return null
           if (!e.limited) throw e
@@ -1744,7 +1751,7 @@ export async function searchMail(a, { fetcher = fetch, dir = CONFIG_DIR, clock =
 /** One Gmail thread or Slack conversation read whole, also when it is not in the inbox (a search result the person
  *  opens): the Inbox's thread plus `inbox` / `unread` (Gmail: from its labels; Slack: neither). {channel, connector,
  *  account, ext} */
-export async function fetchThread(a, { fetcher = fetch, dir = CONFIG_DIR } = {}) {
+export async function fetchThread(a, { fetcher = fetch, dir = CONFIG_DIR, clock = Date.now, sleep } = {}) {
   const c = a?.connector ? connectorsOf(dir)[a.connector] : null
   const kind = adapterOf(a ?? {}, c)
   if (!kind) return { ok: false, unsupported: true }
@@ -1752,9 +1759,11 @@ export async function fetchThread(a, { fetcher = fetch, dir = CONFIG_DIR } = {})
   try {
     if (kind === 'slack') return await fetchSlack(a, c, fetcher)
     const token = await googleToken(c, fetcher, dir)
-    const profile = await getJson(fetcher, `${GMAIL}/profile`, token)
+    const pacer = gmailPacer({ clock, sleep, deadline: clock() + WAIT_MS })
+    const get = (p, cost) => gmailCall(fetcher, token, pacer, p, cost)
+    const profile = await get('/profile', GMAIL_COST.profile)
     const me = String(profile.emailAddress ?? a.account ?? '').toLowerCase()
-    const th = await getJson(fetcher, `${GMAIL}/threads/${encodeURIComponent(a.ext)}?format=full`, token)
+    const th = await get(`/threads/${encodeURIComponent(a.ext)}?format=full`, GMAIL_COST.thread)
     const t = gmailThread(th, me, { any: true })
     if (!t) return { ok: false, error: 'This mail thread is empty.' }
     const labels = new Set((th.messages ?? []).flatMap(m => m.labelIds ?? []))
@@ -1777,25 +1786,24 @@ export async function runSync(input, { fetcher = fetch, dir = CONFIG_DIR, now = 
   if (input?.fetch) return fetchThread(input.fetch, { fetcher, dir })
   if (input?.agenda) return readAgenda(input.agenda, { fetcher, dir })
   const conns = connectorsOf(dir)
-  const results = []
-  // One deadline for the whole run, so several Gmail accounts together stay within the server's time for the kit.
+  // One deadline for the whole run, so it stays within the server's time for the kit. The channels are read side by
+  // side: Gmail's quota is per account, so a long first read of one never holds up the new messages of another.
   const deadline = clock() + RUN_MS
-  for (const src of input?.sources ?? []) {
+  const read = async src => {
     const c = src.connector ? conns[src.connector] : null
     const kind = adapterOf(src, c)
     if (!kind) {
       // No adapter for this connector: not asked again until it changes. A missing connector is an error (it may come back).
-      results.push(c ? { id: src.id, ok: false, unsupported: true, error: `no code adapter for ${src.channel} through ${c.recipe ?? src.connector}` } : { id: src.id, ok: false, error: `no connector ${src.connector ?? ''}: add it again under Connectors`.trim() })
-      continue
+      return c ? { id: src.id, ok: false, unsupported: true, error: `no code adapter for ${src.channel} through ${c.recipe ?? src.connector}` } : { id: src.id, ok: false, error: `no connector ${src.connector ?? ''}: add it again under Connectors`.trim() }
     }
     try {
       const r = kind === 'gmail' ? await syncGmail(src, c, { fetcher, dir, now, clock, sleep, deadline }) : await syncSlack(src, c, { fetcher, now })
-      results.push({ id: src.id, ok: true, ...r })
+      return { id: src.id, ok: true, ...r }
     } catch (e) {
-      results.push({ id: src.id, ok: false, error: cutText(String(e.message ?? e), 300) })
+      return { id: src.id, ok: false, error: cutText(String(e.message ?? e), 300) }
     }
   }
-  return { results }
+  return { results: await Promise.all((input?.sources ?? []).map(read)) }
 }
 
 export async function inboxSyncCommand() {
