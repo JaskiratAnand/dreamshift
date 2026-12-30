@@ -1,5 +1,5 @@
-// Archive in the Inbox while a newer mail of the conversation is not read in yet: that mail stays in the Gmail inbox,
-// unread, and the next sync opens the conversation again (server/inboxsync.ts mirrorInCode, kit mirrorAction).
+// Archive or Send in the Inbox while a newer mail of the conversation is not read in yet: that mail stays in the Gmail
+// inbox, unread, and the next sync opens the conversation again (server/inboxsync.ts mirrorInCode, kit mirrorAction).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -21,7 +21,7 @@ fs.writeFileSync(path.join(dir, 'kit', 'google', 'me@example.com.json'), JSON.st
 
 // A Gmail with labels per message and a history, like the real one.
 const mails: { id: string; threadId: string; text: string; at: number; labels: Set<string> }[] = [];
-const receive = (threadId: string, text: string) => mails.push({ id: `m${mails.length + 1}`, threadId, text, at: Date.now(), labels: new Set(['INBOX', 'UNREAD']) });
+const receive = (threadId: string, text: string, labels = ['INBOX', 'UNREAD']) => mails.push({ id: `m${mails.length + 1}`, threadId, text, at: Date.now(), labels: new Set(labels) });
 const labelsOf = (text: string) => [...mails.find((m) => m.text === text)!.labels].sort();
 const real = globalThis.fetch;
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -47,9 +47,13 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     change((m) => ids.includes(m.id));
     return new Response(null, { status: 204 });
   }
+  if (p === '/messages/send') {
+    receive(JSON.parse(String(init?.body)).threadId, 'My reply', ['SENT']);
+    return ok({ id: mails.at(-1)!.id });
+  }
   const [, id, modify] = p.match(/^\/threads\/([^/]+)(\/modify)?$/) ?? [];
   if (modify) return change((m) => m.threadId === id), ok({ id });
-  return ok({ id, messages: mails.filter((m) => m.threadId === id).map((m) => ({ id: m.id, threadId: id, labelIds: [...m.labels], internalDate: String(m.at), payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: 'Ann <ann@example.com>' }, { name: 'To', value: 'me@example.com' }, { name: 'Subject', value: 'News' }], body: { data: Buffer.from(m.text).toString('base64url') } } })) });
+  return ok({ id, messages: mails.filter((m) => m.threadId === id).map((m) => ({ id: m.id, threadId: id, labelIds: [...m.labels], internalDate: String(m.at), payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: m.labels.has('SENT') ? 'me@example.com' : 'Ann <ann@example.com>' }, { name: 'To', value: 'me@example.com' }, { name: 'Subject', value: 'News' }], body: { data: Buffer.from(m.text).toString('base64url') } } })) });
 }) as typeof fetch;
 
 const { callApi } = await import('./tools.ts');
@@ -75,4 +79,16 @@ test('Archive leaves a mail the Inbox has not read yet in the Gmail inbox, and t
   // Now the person has it: Archive takes the whole conversation out of the Gmail inbox.
   await post(`/api/inbox/threads/${thread().id}`, { state: 'done', unread: false });
   await until('archived with the rest', () => !labelsOf('The server is on fire').length);
+});
+
+test('Send too: the reply does not answer a mail the Inbox had not read in yet', async () => {
+  receive('t2', 'Is 5000 fine?');
+  await syncPerson(null);
+  const thread = () => inbox.readInbox(null).threads.find((t) => t.ext === 't2')!;
+  receive('t2', 'I meant 50000');
+  assert.equal((await post(`/api/inbox/threads/${thread().id}/send`, { text: 'My reply' })).body.state, 'done');
+  assert.deepEqual(labelsOf('I meant 50000'), ['INBOX', 'UNREAD']);
+  await syncPerson(null);
+  assert.deepEqual([thread().state, thread().unread, thread().messages.map((m) => m.text)], ['needs', true, ['Is 5000 fine?', 'I meant 50000', 'My reply']]);
+  assert.deepEqual(labelsOf('I meant 50000'), ['INBOX', 'UNREAD'], 'still there after the sync');
 });

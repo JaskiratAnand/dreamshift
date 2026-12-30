@@ -32,6 +32,9 @@ export type InboxMessage = {
   reply?: string;
   url?: string;
   files?: string[];
+  /** The person's own, sent from here: the time of the newest message from someone else when it was written. It answers
+   *  nothing that came in later (`isAnswered` in server/inbox.ts). */
+  upTo?: number;
 };
 
 /** Each edit is a fresh object, including when someone types the same text again. */
@@ -47,6 +50,8 @@ export type InboxDraft = {
   state: "ready" | "sending" | "failed";
   /** When Send started (a send left "sending" over 5 minutes counts as failed). */
   sendingAt?: number;
+  /** Set at Send: what the reply answers (`InboxMessage.upTo`). */
+  upTo?: number;
   /** What the agent used or why (one line), shown under the draft. */
   note?: string;
   to?: string;
@@ -68,7 +73,7 @@ export type InboxThread = {
   state: ThreadState;
   draft?: InboxDraft;
   /** A held non-code send kept apart from a newer ready draft until the agent reports it sent or failed. */
-  pendingSend?: { text: string; at: number };
+  pendingSend?: { text: string; at: number; upTo?: number };
   unread?: boolean;
   snoozeUntil?: number;
   /** When Dreamshift last changed it in the real mailbox (server/inbox.ts markMirrored). */

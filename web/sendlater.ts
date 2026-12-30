@@ -50,6 +50,8 @@ export type OutItem = {
   kind: OutKind;
   /** The reply's conversation (reply), or the new mail's once it went out (compose). */
   thread?: string;
+  /** What the reply answers: the conversation's newest message from someone else when it was written (`InboxMessage.upTo`). */
+  upTo?: number;
   source: string;
   body: OutBody;
   createdAt: number;
