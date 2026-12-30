@@ -321,8 +321,9 @@ export function threadOrder(messages: InboxMessage[]): ShownMessage[] {
 export type FoldItem = { kind: "open"; m: ShownMessage } | { kind: "line"; m: ShownMessage } | { kind: "more"; ids: string[] };
 export function foldThread(shown: ShownMessage[], chat: boolean, opened: ReadonlySet<string> = new Set(), all = false): FoldItem[] {
   if (chat || shown.length <= 2) return shown.map((m) => ({ kind: "open", m }));
-  const lastMine = shown.reduce((i, m, k) => (m.fromMe ? k : i), -1);
-  const open = (m: ShownMessage, k: number) => k === shown.length - 1 || (k > lastMine && !m.fromMe) || opened.has(m.id);
+  // As `answers` in server/inbox.ts: a reply sent from here answers only what was there when it was written.
+  const answered = (o: ShownMessage, k: number) => shown.some((m, i) => m.fromMe && (m.upTo === undefined ? i > k : m.upTo >= o.at));
+  const open = (m: ShownMessage, k: number) => k === shown.length - 1 || (!m.fromMe && !answered(m, k)) || opened.has(m.id);
   const out: FoldItem[] = [];
   let run: ShownMessage[] = [];
   const flush = () => {
