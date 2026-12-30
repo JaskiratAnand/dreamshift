@@ -709,7 +709,7 @@ enum Demo {
                          "text": (words["explain"] as? String ?? "").replacingOccurrences(of: "{n}", with: "\(i + 1)")])
         case "archive": s.tasks[ti].merge(["status": "archived", "pending": NSNull(), "busy": false, "archivedAt": now]) { _, x in x }
         case "unarchive": s.tasks[ti].merge(["status": "input", "pending": "done", "archivedAt": NSNull()]) { _, x in x }
-        case "restore": // Undo of Archive (Store.undoArchive): the state from before
+        case "restore": // Undo of Archive or of a reminder (Store.restoreBody): the state to put back
             s.tasks[ti].merge(["status": b["status"] ?? "input", "pending": b["pending"] ?? NSNull(), "remindAt": b["remindAt"] ?? NSNull(), "remindThen": b["remindThen"] ?? NSNull(), "archivedAt": NSNull()]) { _, x in x }
             if b["resume"] as? Bool == true { work() }
         case "remind": s.tasks[ti]["remindAt"] = (b["until"] as? Double) ?? now + 86_400_000

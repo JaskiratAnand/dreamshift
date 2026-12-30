@@ -689,7 +689,7 @@ object Demo {
             }
             "archive" -> t.putAll(mapOf("status" to "archived", "pending" to null, "busy" to false, "archivedAt" to now))
             "unarchive" -> t.putAll(mapOf("status" to "input", "pending" to "done", "archivedAt" to null))
-            "restore" -> { // Undo of Archive (Store.undoArchive): the state from before
+            "restore" -> { // Undo of Archive or of a reminder (Store.restoreBody): the state to put back
                 t.putAll(mapOf("status" to b["status"], "pending" to b["pending"], "remindAt" to b["remindAt"], "remindThen" to b["remindThen"], "archivedAt" to null))
                 if (b["resume"] == true) work()
             }
