@@ -518,7 +518,7 @@ const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me'
 // below GMAIL_UNITS_PER_MIN, spends at most RUN_UNITS per run (runs every 2 minutes, more after a send), waits and
 // retries on 403 quota / 429 (Retry-After, else backoff), and when it is still limited it stops the run and keeps what
 // it read: the cursor moves on and the threads not read yet wait in `pending` for the next run.
-export const GMAIL_COST = { profile: 1, history: 2, list: 10, thread: 10, modify: 10 }
+export const GMAIL_COST = { profile: 1, history: 2, list: 10, thread: 10, modify: 10, batch: 50 }
 export const GMAIL_UNITS_PER_MIN = 4000
 /** Units one run may spend; the pacer lets this many go at once before it spaces requests out. */
 export const RUN_UNITS = 1500
@@ -616,6 +616,19 @@ const pendingOf = v => {
   return out.slice(0, PENDING_MAX)
 }
 
+/** The messages that came into `label` after the history id `cursor`; `whole`: false when there are more than 5 pages. */
+async function addedSince(get, cursor, label) {
+  const added = []
+  let page = ''
+  for (let i = 0; i < 5; i++) {
+    const h = await get(`/history?startHistoryId=${encodeURIComponent(cursor)}&historyTypes=messageAdded&labelId=${label}&maxResults=500${page ? `&pageToken=${page}` : ''}`, GMAIL_COST.history)
+    for (const e of h.history ?? []) for (const a of e.messagesAdded ?? []) if (a.message?.threadId) added.push(a.message)
+    if (!h.nextPageToken) return { added, whole: true }
+    page = h.nextPageToken
+  }
+  return { added, whole: false }
+}
+
 export async function syncGmail(src, c, { fetcher = fetch, dir = CONFIG_DIR, now = Date.now(), clock = Date.now, sleep, deadline, budget, perMinute } = {}) {
   const token = await googleToken(c, fetcher, dir)
   const pacer = gmailPacer({ clock, sleep, budget, perMinute, deadline: deadline ?? clock() + RUN_MS })
@@ -643,18 +656,9 @@ export async function syncGmail(src, c, { fetcher = fetch, dir = CONFIG_DIR, now
       // it was answered (answeredToDone in server/inbox.ts). SENT brings its thread in too; one not in the inbox
       // reads as nothing (gmailThread). One label per history request, so two walks from the same cursor.
       for (const label of ['INBOX', 'SENT']) {
-        let page = ''
-        let walked = false
-        for (let i = 0; i < 5; i++) {
-          const h = await get(`/history?startHistoryId=${encodeURIComponent(src.cursor)}&historyTypes=messageAdded&labelId=${label}&maxResults=500${page ? `&pageToken=${page}` : ''}`, GMAIL_COST.history)
-          for (const e of h.history ?? []) for (const a of e.messagesAdded ?? []) if (a.message?.threadId) ids.add(a.message.threadId)
-          if (!h.nextPageToken) {
-            walked = true
-            break
-          }
-          page = h.nextPageToken
-        }
-        if (!walked) done = false
+        const { added, whole } = await addedSince(get, src.cursor, label)
+        for (const m of added) ids.add(m.threadId)
+        if (!whole) done = false
       }
       // More than one run can read (a long outage, a mail burst): a catch-up of the newest threads instead.
       if (!done || ids.size > MAX_THREADS) ids = null
@@ -1369,9 +1373,22 @@ export async function sendReply(s, { fetcher = fetch, dir = CONFIG_DIR } = {}) {
   }
 }
 
+/** The mails in the thread `ext` that came into the Gmail inbox after the last sync and that the Inbox does not have. */
+async function unseenIn(get, { ext, cursor, messages = [] }) {
+  try {
+    const { added } = await addedSince(get, cursor, 'INBOX')
+    return new Set(added.filter(m => m.threadId === ext && !messages.includes(m.id)).map(m => m.id))
+  } catch (e) {
+    if (e.status !== 404) throw e
+    return new Set() // the cursor is too old: the whole thread, like without one
+  }
+}
+
 /** What the person does in the Inbox, done in the real mailbox too (Gmail: labels; Slack: read). Actions: `archive` (out of
  *  the inbox), `inbox` (back in it), `read`, `unread`. Slack has no inbox: only `read` of a direct message (conversations.mark up to `ts`).
- *  {channel, connector, account, ext, action, ts?} */
+ *  `cursor` (the last sync's) and `messages` (the ids the Inbox has): `archive` and `read` leave out a mail that came
+ *  in after that sync, so the next one still brings it.
+ *  {channel, connector, account, ext, action, ts?, cursor?, messages?} */
 const GMAIL_LABELS = { archive: { removeLabelIds: ['INBOX'] }, inbox: { addLabelIds: ['INBOX'] }, read: { removeLabelIds: ['UNREAD'] }, unread: { addLabelIds: ['UNREAD'] } }
 export async function mirrorAction(a, { fetcher = fetch, dir = CONFIG_DIR, clock = Date.now, sleep } = {}) {
   const c = a?.connector ? connectorsOf(dir)[a.connector] : null
@@ -1381,7 +1398,17 @@ export async function mirrorAction(a, { fetcher = fetch, dir = CONFIG_DIR, clock
       const token = await googleToken(c, fetcher, dir)
       // A label change is safe to repeat: on a quota answer it waits and tries again, for at most 30 s.
       const pacer = gmailPacer({ clock, sleep, deadline: clock() + 30_000 })
-      await gmailCall(fetcher, token, pacer, `/threads/${encodeURIComponent(a.ext)}/modify`, GMAIL_COST.modify, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(GMAIL_LABELS[a.action]) })
+      const get = (p, cost) => gmailCall(fetcher, token, pacer, p, cost)
+      const post = (p, cost, body) => gmailCall(fetcher, token, pacer, p, cost, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+      const labels = GMAIL_LABELS[a.action]
+      const thread = `/threads/${encodeURIComponent(a.ext)}`
+      const unseen = labels.removeLabelIds && a.cursor ? await unseenIn(get, a) : new Set()
+      if (!unseen.size) await post(`${thread}/modify`, GMAIL_COST.modify, labels)
+      else {
+        const all = (await get(`${thread}?format=minimal`, GMAIL_COST.thread)).messages ?? []
+        const ids = all.filter(m => !unseen.has(m.id) && labels.removeLabelIds.some(l => m.labelIds?.includes(l))).map(m => m.id)
+        if (ids.length) await post('/messages/batchModify', GMAIL_COST.batch, { ids, ...labels })
+      }
       return { ok: true }
     }
     // Only a direct message (ext = the channel alone): in a channel or a sub-thread, conversations.mark would mark the

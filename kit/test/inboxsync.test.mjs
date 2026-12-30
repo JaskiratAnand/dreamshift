@@ -839,6 +839,34 @@ test('mirrorAction: Gmail labels for archive, inbox, read and unread; Slack mark
   assert.equal((await s.mirrorAction({ channel: 'email', connector: 'google-work', ext: 't9', action: 'archive' }, { fetcher: refused, dir })).ok, false)
 })
 
+test('mirrorAction: archive and read leave out a mail that came in after the last sync', async () => {
+  gmailSetup()
+  const box = { m1: ['INBOX'], m2: ['SENT'], m3: ['INBOX', 'UNREAD'] }
+  let added = [{ id: 'm3', threadId: 't9' }, { id: 'x1', threadId: 'other' }]
+  let calls = []
+  const fetcher = async (url, init = {}) => {
+    const u = new URL(url)
+    const p = u.pathname.replace('/gmail/v1/users/me', '')
+    calls.push(init.body ? [p, JSON.parse(init.body)] : [p + u.search])
+    if (p === '/messages/batchModify') return new Response(null, { status: 204 })
+    if (p === '/history') return added ? new Response(JSON.stringify({ history: added.map(message => ({ messagesAdded: [{ message }] })) })) : new Response('{}', { status: 404 })
+    return new Response(JSON.stringify({ id: 't9', messages: Object.entries(box).map(([id, labelIds]) => ({ id, labelIds })) }))
+  }
+  const run = async (action, messages = ['m1', 'm2']) => {
+    calls = []
+    assert.deepEqual(await s.mirrorAction({ channel: 'email', connector: 'google-work', ext: 't9', action, cursor: '500', messages }, { fetcher, dir }), { ok: true })
+    return calls
+  }
+  const history = ['/history?startHistoryId=500&historyTypes=messageAdded&labelId=INBOX&maxResults=500']
+  const whole = remove => ['/threads/t9/modify', { removeLabelIds: [remove] }]
+  assert.deepEqual(await run('archive'), [history, ['/threads/t9?format=minimal'], ['/messages/batchModify', { ids: ['m1'], removeLabelIds: ['INBOX'] }]])
+  assert.deepEqual(await run('read'), [history, ['/threads/t9?format=minimal']], 'only the new one is unread: nothing to change')
+  assert.deepEqual(await run('archive', ['m1', 'm2', 'm3']), [history, whole('INBOX')], 'the Inbox has it: the whole thread')
+  assert.deepEqual(await run('inbox'), [['/threads/t9/modify', { addLabelIds: ['INBOX'] }]], 'back in the inbox: always the whole thread')
+  added = null
+  assert.deepEqual(await run('read'), [history, whole('UNREAD')], 'a cursor Gmail no longer knows: the whole thread')
+})
+
 test('Gmail quota: which errors wait, Retry-After, the pacer spaces requests and keeps to its budget', async () => {
   assert.equal(s.isQuotaError({ status: 429 }), true)
   assert.equal(s.isQuotaError({ status: 403, reasons: ['rateLimitExceeded'] }), true)

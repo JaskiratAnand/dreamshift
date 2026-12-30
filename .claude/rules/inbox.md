@@ -65,6 +65,8 @@ A mail without text (often only a subject) is a message like any other when it h
 
 Answered conversations brought back on purpose (a due reminder in `wakeSnoozed`, the person's Back to Inbox in `updateThread`, or moved back into the Gmail inbox in `applyMirror`) record `backAt`: `answeredToDone` leaves them in the Inbox until the person writes a newer message or archives them (`server/inbox.test.ts`).
 
+Taking a label off in Gmail (archive, read) never touches a mail the Inbox has not read in yet: `mirrorInCode` passes the sync's cursor and the message ids it has, `mirrorAction` leaves out what came in since (`unseenIn`). What counts as new is Gmail's history since the cursor, never just an id the Inbox does not know: an older unknown message would keep its label and bring the conversation back after every Archive (`server/inbox-archive-unseen.test.ts`).
+
 A conversation's session follows the conversation in one place, `server/inboxsync.ts`: `archiveSession` puts it away with a Done (the person's Done in the Inbox stops it first; a Done in Gmail leaves a working or asking one alone), `unarchiveSession` brings it back (back from Done, a message to it), and the mirror of a Done the sync made is `mirrorActions` from open to done. `doneInInbox` in `web/inbox.ts` stays: a conversation done by the agent or because the person answered last keeps its session, which must not open as the next task.
 
 On a shared server an Inbox conversation's session is its owner's alone, listed or not (`ownerOnlyTask` in `store.ts`, used by `tasksFor` and the WebSocket in `index.ts`, as `can` in `authz.ts` says for reading it; test in `server/authz.test.ts`).
